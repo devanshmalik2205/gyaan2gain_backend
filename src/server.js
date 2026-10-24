@@ -114,6 +114,85 @@ app.get("/api/health", async (req, res) => {
 });
 
 // ==================================================
+// SKILLS FETCHING
+// ==================================================
+
+app.get("/api/skills", async (req, res) => {
+    try {
+        const skillsResult = await pool.query(`
+            SELECT skill_id, name, category_id 
+            FROM skills 
+            WHERE status = 'APPROVED' 
+            ORDER BY name ASC
+        `);
+        res.json({ success: true, skills: skillsResult.rows });
+    } catch (error) {
+        console.error("Fetch skills error:", error);
+        res.status(500).json({ success: false, message: "Failed to fetch skills" });
+    }
+});
+
+// ==================================================
+// ONBOARDING (PROFILE & SKILLS SETUP)
+// ==================================================
+
+app.post("/api/onboarding", requireAuth, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const firebaseUid = req.firebaseUser.uid;
+        const { fullName, username, bio, city, teachSkills, learnSkills } = req.body;
+
+        await client.query('BEGIN');
+
+        // 1. Get the local user ID
+        const userRes = await client.query('SELECT id FROM users WHERE firebase_uid = $1 LIMIT 1', [firebaseUid]);
+        if (userRes.rows.length === 0) throw new Error("User not found");
+        const userId = userRes.rows[0].id;
+
+        // 2. Insert into user_profiles
+        await client.query(`
+            INSERT INTO user_profiles (user_id, full_name, username, bio, city)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (user_id) DO UPDATE 
+            SET full_name = EXCLUDED.full_name, username = EXCLUDED.username, bio = EXCLUDED.bio, city = EXCLUDED.city
+        `, [userId, fullName, username, bio, city]);
+
+        // 3. Insert Teach Skills
+        if (teachSkills && teachSkills.length > 0) {
+            for (const skillId of teachSkills) {
+                await client.query(`
+                    INSERT INTO user_skills (user_id, skill_id, skill_type) 
+                    VALUES ($1, $2, 'TEACH')
+                    ON CONFLICT DO NOTHING
+                `, [userId, skillId]);
+            }
+        }
+
+        // 4. Insert Learn Skills
+        if (learnSkills && learnSkills.length > 0) {
+            for (const skillId of learnSkills) {
+                await client.query(`
+                    INSERT INTO user_skills (user_id, skill_id, skill_type) 
+                    VALUES ($1, $2, 'LEARN')
+                    ON CONFLICT DO NOTHING
+                `, [userId, skillId]);
+            }
+        }
+
+        await client.query('COMMIT');
+        res.json({ success: true, message: "Profile setup complete" });
+
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error("Onboarding error:", error);
+        res.status(500).json({ success: false, message: error.message || "Failed to save profile" });
+    } finally {
+        client.release();
+    }
+});
+
+
+// ==================================================
 // CURRENT USER
 // ==================================================
 
@@ -131,33 +210,33 @@ app.get("/api/me", requireAuth, async (req, res) => {
         // ----------------------------------------------
         // Check if user already exists in our database
         // ----------------------------------------------
+
         const existingUser = await pool.query(
             `
             SELECT *
             FROM users
-            WHERE firebase_uid = $1 OR (email = $2 AND email IS NOT NULL)
+            WHERE firebase_uid = $1
             LIMIT 1
             `,
-            [firebaseUid, email]
+            [firebaseUid]
         );
 
+
         if (existingUser.rows.length > 0) {
+
             const user = existingUser.rows[0];
-            
-            // If we found them by email but firebase_uid is missing, update it
-            if (!user.firebase_uid) {
-                await pool.query(
-                    `UPDATE users SET firebase_uid = $1 WHERE id = $2`,
-                    [firebaseUid, user.id]
-                );
-            }
+
+            // Check if profile exists
+            const profileRes = await pool.query('SELECT profile_id FROM user_profiles WHERE user_id = $1 LIMIT 1', [user.id]);
+            const hasProfile = profileRes.rows.length > 0;
 
             return res.json({
                 success: true,
-                user,
+                user: { ...user, hasProfile },
                 firebaseUser,
             });
         }
+
 
         // ----------------------------------------------
         // Create local user
