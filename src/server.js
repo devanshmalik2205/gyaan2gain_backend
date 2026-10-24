@@ -9,7 +9,6 @@ import { pool } from "./db.js";
 
 dotenv.config();
 
-
 // ==================================================
 // FIREBASE ADMIN INITIALIZATION
 // ==================================================
@@ -26,18 +25,12 @@ if (!getApps().length) {
 
 const firebaseAuth = getAuth();
 
-
 // ==================================================
-// EXPRESS APP
+// EXPRESS APP & CORS
 // ==================================================
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-
-
-// ==================================================
-// CORS
-// ==================================================
 
 const allowedOrigins = process.env.FRONTEND_URL
     ? process.env.FRONTEND_URL.split(",").map((url) => url.trim())
@@ -56,13 +49,7 @@ app.use(
     })
 );
 
-
-// ==================================================
-// BODY PARSER
-// ==================================================
-
 app.use(express.json());
-
 
 // ==================================================
 // FIREBASE AUTH MIDDLEWARE
@@ -85,7 +72,6 @@ const requireAuth = async (req, res, next) => {
     }
 };
 
-
 // ==================================================
 // HEALTH CHECK
 // ==================================================
@@ -99,7 +85,6 @@ app.get("/api/health", async (req, res) => {
         res.status(500).json({ success: false, message: "API is running but database connection failed" });
     }
 });
-
 
 // ==================================================
 // SKILLS FETCHING (FOR ONBOARDING)
@@ -119,7 +104,6 @@ app.get("/api/skills", async (req, res) => {
         res.status(500).json({ success: false, message: "Failed to fetch skills" });
     }
 });
-
 
 // ==================================================
 // ONBOARDING (PROFILE & SKILLS SETUP)
@@ -146,27 +130,42 @@ app.post("/api/onboarding", requireAuth, async (req, res) => {
             SET full_name = EXCLUDED.full_name, username = EXCLUDED.username, bio = EXCLUDED.bio, city = EXCLUDED.city
         `, [userId, fullName, username, bio, city]);
 
-        // 3. Insert Teach Skills
-        if (teachSkills && teachSkills.length > 0) {
-            for (const skillId of teachSkills) {
-                await client.query(`
-                    INSERT INTO user_skills (user_id, skill_id, skill_type) 
-                    VALUES ($1, $2, 'TEACH')
-                    ON CONFLICT DO NOTHING
-                `, [userId, skillId]);
-            }
-        }
+        // Helper function to process skills (handles dynamic user-added skills)
+        const processSkills = async (skills, skillType) => {
+            if (!skills || !skills.length) return;
+            
+            for (const skill of skills) {
+                let actualSkillId = skill.id;
+                
+                // If it's a custom skill added by the user, dynamically insert it into the DB
+                if (skill.isCustom) {
+                    // Check if it miraculously exists by name to avoid duplicates
+                    const existing = await client.query('SELECT skill_id FROM skills WHERE lower(name) = lower($1)', [skill.name]);
+                    if (existing.rows.length > 0) {
+                        actualSkillId = existing.rows[0].skill_id;
+                    } else {
+                        // Insert new custom skill into the skills table
+                        const newSkill = await client.query(`
+                            INSERT INTO skills (name, skill_type, status, created_by)
+                            VALUES ($1, 'USER', 'APPROVED', $2)
+                            RETURNING skill_id
+                        `, [skill.name, userId]);
+                        actualSkillId = newSkill.rows[0].skill_id;
+                    }
+                }
 
-        // 4. Insert Learn Skills
-        if (learnSkills && learnSkills.length > 0) {
-            for (const skillId of learnSkills) {
+                // Safely insert into user_skills mapping
                 await client.query(`
                     INSERT INTO user_skills (user_id, skill_id, skill_type) 
-                    VALUES ($1, $2, 'LEARN')
-                    ON CONFLICT DO NOTHING
-                `, [userId, skillId]);
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (user_id, skill_id, skill_type) DO NOTHING
+                `, [userId, actualSkillId, skillType]);
             }
-        }
+        };
+
+        // 3. Process Skills
+        await processSkills(teachSkills, 'TEACH');
+        await processSkills(learnSkills, 'LEARN');
 
         await client.query('COMMIT');
         res.json({ success: true, message: "Profile setup complete" });
@@ -179,7 +178,6 @@ app.post("/api/onboarding", requireAuth, async (req, res) => {
         client.release();
     }
 });
-
 
 // ==================================================
 // CURRENT USER
@@ -248,19 +246,9 @@ app.get("/api/me", requireAuth, async (req, res) => {
     }
 });
 
-
-// ==================================================
-// FIREBASE USER INFO
-// ==================================================
-
 app.get("/api/auth/me", requireAuth, async (req, res) => {
     res.json({ success: true, firebaseUser: req.firebaseUser });
 });
-
-
-// ==================================================
-// GLOBAL ERROR HANDLER
-// ==================================================
 
 app.use((error, req, res, next) => {
     console.error("Server error:", error);
@@ -269,11 +257,6 @@ app.use((error, req, res, next) => {
     }
     res.status(500).json({ success: false, message: "Internal server error" });
 });
-
-
-// ==================================================
-// START SERVER
-// ==================================================
 
 app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);
