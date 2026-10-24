@@ -9,6 +9,7 @@
   "keywords": [],
   "dependencies": {
     "cors": "^2.8.6",
+    "csv-parser": "^3.2.1",
     "dotenv": "^18.0.4",
     "express": "^5.2.1",
     "firebase-admin": "^14.5.0",
