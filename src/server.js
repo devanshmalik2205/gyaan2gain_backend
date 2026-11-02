@@ -32,9 +32,10 @@ const firebaseAuth = getAuth();
 const app = express();
 const PORT = process.env.PORT || 10000;
 
+// FIX: Ensure localhost is always allowed for local development
 const allowedOrigins = process.env.FRONTEND_URL
     ? process.env.FRONTEND_URL.split(",").map((url) => url.trim())
-    : [];
+    : ["http://localhost:5173", "http://127.0.0.1:5173"];
 
 app.use(
     cors({
@@ -130,19 +131,21 @@ app.post("/api/onboarding", requireAuth, async (req, res) => {
             SET full_name = EXCLUDED.full_name, username = EXCLUDED.username, bio = EXCLUDED.bio, city = EXCLUDED.city
         `, [userId, fullName, username, bio, city]);
 
-        // Helper function to process skills safely
+        // Helper function to process skills (handles dynamic user-added skills)
         const processSkills = async (skills, skillType) => {
             if (!skills || !skills.length) return;
             
             for (const skill of skills) {
                 let actualSkillId = skill.id;
                 
-                // Dynamically insert custom skills
+                // If it's a custom skill added by the user, dynamically insert it into the DB
                 if (skill.isCustom) {
+                    // Check if it miraculously exists by name to avoid duplicates
                     const existing = await client.query('SELECT skill_id FROM skills WHERE lower(name) = lower($1)', [skill.name]);
                     if (existing.rows.length > 0) {
                         actualSkillId = existing.rows[0].skill_id;
                     } else {
+                        // Insert new custom skill into the skills table
                         const newSkill = await client.query(`
                             INSERT INTO skills (name, skill_type, status, created_by)
                             VALUES ($1, 'USER', 'APPROVED', $2)
@@ -152,18 +155,12 @@ app.post("/api/onboarding", requireAuth, async (req, res) => {
                     }
                 }
 
-                // Safely check if mapping exists before inserting to avoid constraint crashes
-                const existingMapping = await client.query(
-                    'SELECT id FROM user_skills WHERE user_id = $1 AND skill_id = $2 AND skill_type = $3',
-                    [userId, actualSkillId, skillType]
-                );
-
-                if (existingMapping.rows.length === 0) {
-                    await client.query(`
-                        INSERT INTO user_skills (user_id, skill_id, skill_type) 
-                        VALUES ($1, $2, $3)
-                    `, [userId, actualSkillId, skillType]);
-                }
+                // Safely insert into user_skills mapping
+                await client.query(`
+                    INSERT INTO user_skills (user_id, skill_id, skill_type) 
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (user_id, skill_id, skill_type) DO NOTHING
+                `, [userId, actualSkillId, skillType]);
             }
         };
 
@@ -192,10 +189,16 @@ app.get("/api/me", requireAuth, async (req, res) => {
         const firebaseUser = req.firebaseUser;
         const firebaseUid = firebaseUser.uid;
         
-        const existingUser = await pool.query(`SELECT * FROM users WHERE firebase_uid = $1 LIMIT 1`, [firebaseUid]);
+        // Check if user already exists in our database
+        const existingUser = await pool.query(
+            `SELECT * FROM users WHERE firebase_uid = $1 LIMIT 1`,
+            [firebaseUid]
+        );
 
         if (existingUser.rows.length > 0) {
             const user = existingUser.rows[0];
+
+            // Check if profile exists
             const profileRes = await pool.query('SELECT profile_id FROM user_profiles WHERE user_id = $1 LIMIT 1', [user.id]);
             const hasProfile = profileRes.rows.length > 0;
 
@@ -206,6 +209,7 @@ app.get("/api/me", requireAuth, async (req, res) => {
             });
         }
 
+        // Create local user if they don't exist
         const phoneNumber = firebaseUser.phone_number || null;
         const email = firebaseUser.email || null;
         const name = firebaseUser.name || email?.split('@')[0] || "Gyaan2Gain User";
@@ -219,7 +223,15 @@ app.get("/api/me", requireAuth, async (req, res) => {
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING *
             `,
-            [firebaseUid, phoneNumber, Boolean(phoneNumber), name, email, Boolean(email), image]
+            [
+                firebaseUid,
+                phoneNumber,
+                Boolean(phoneNumber), 
+                name,
+                email,
+                Boolean(email), 
+                image,
+            ]
         );
 
         return res.status(201).json({
