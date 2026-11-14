@@ -6,6 +6,7 @@ import { initializeApp, cert, getApps } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 
 import { pool } from "./db.js";
+import createListingsRouter from "./listings.js";
 
 dotenv.config();
 
@@ -246,6 +247,8 @@ app.get("/api/me", requireAuth, async (req, res) => {
         return res.status(500).json({ success: false, message: "Failed to get or create user" });
     }
 });
+
+app.use("/api/listings", createListingsRouter(requireAuth));
 
 app.get("/api/auth/me", requireAuth, async (req, res) => {
     res.json({ success: true, firebaseUser: req.firebaseUser });
