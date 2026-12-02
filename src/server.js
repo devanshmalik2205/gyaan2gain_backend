@@ -32,7 +32,6 @@ const firebaseAuth = getAuth();
 const app = express();
 const PORT = process.env.PORT || 10000;
 
-// FIX: Ensure localhost is always allowed for local development
 const allowedOrigins = process.env.FRONTEND_URL
     ? process.env.FRONTEND_URL.split(",").map((url) => url.trim())
     : ["http://localhost:5173", "http://127.0.0.1:5173"];
@@ -73,6 +72,15 @@ const requireAuth = async (req, res, next) => {
     }
 };
 
+// Helper to resolve internal Neon user_id from firebase_uid
+async function getLocalUserId(clientOrPool, firebaseUid) {
+    const res = await clientOrPool.query(
+        "SELECT id FROM users WHERE firebase_uid = $1 LIMIT 1",
+        [firebaseUid]
+    );
+    return res.rows[0]?.id || null;
+}
+
 // ==================================================
 // HEALTH CHECK
 // ==================================================
@@ -88,7 +96,7 @@ app.get("/api/health", async (req, res) => {
 });
 
 // ==================================================
-// SKILLS FETCHING (FOR ONBOARDING)
+// SKILLS FETCHING (FOR ONBOARDING & PROFILE)
 // ==================================================
 
 app.get("/api/skills", async (req, res) => {
@@ -114,69 +122,359 @@ app.post("/api/onboarding", requireAuth, async (req, res) => {
     const client = await pool.connect();
     try {
         const firebaseUid = req.firebaseUser.uid;
-        const { fullName, username, bio, city, teachSkills, learnSkills } = req.body;
+        const { fullName, username, bio, city, profileImageUrl, teachSkills, learnSkills } = req.body;
 
-        await client.query('BEGIN');
+        await client.query("BEGIN");
 
-        // 1. Get the local user ID
-        const userRes = await client.query('SELECT id FROM users WHERE firebase_uid = $1 LIMIT 1', [firebaseUid]);
-        if (userRes.rows.length === 0) throw new Error("User not found");
-        const userId = userRes.rows[0].id;
+        const userId = await getLocalUserId(client, firebaseUid);
+        if (!userId) throw new Error("User not found");
 
-        // 2. Insert into user_profiles
-        await client.query(`
-            INSERT INTO user_profiles (user_id, full_name, username, bio, city)
-            VALUES ($1, $2, $3, $4, $5)
+        await client.query(
+            `
+            INSERT INTO user_profiles (user_id, full_name, username, bio, city, profile_image_url)
+            VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (user_id) DO UPDATE 
-            SET full_name = EXCLUDED.full_name, username = EXCLUDED.username, bio = EXCLUDED.bio, city = EXCLUDED.city
-        `, [userId, fullName, username, bio, city]);
+            SET full_name = EXCLUDED.full_name,
+                username = EXCLUDED.username,
+                bio = EXCLUDED.bio,
+                city = EXCLUDED.city,
+                profile_image_url = COALESCE(EXCLUDED.profile_image_url, user_profiles.profile_image_url),
+                updated_at = NOW()
+            `,
+            [userId, fullName, username, bio || "", city || "", profileImageUrl || null]
+        );
 
-        // Helper function to process skills (handles dynamic user-added skills)
         const processSkills = async (skills, skillType) => {
             if (!skills || !skills.length) return;
-            
+
             for (const skill of skills) {
                 let actualSkillId = skill.id;
-                
-                // If it's a custom skill added by the user, dynamically insert it into the DB
+
                 if (skill.isCustom) {
-                    // Check if it miraculously exists by name to avoid duplicates
-                    const existing = await client.query('SELECT skill_id FROM skills WHERE lower(name) = lower($1)', [skill.name]);
+                    const existing = await client.query(
+                        "SELECT skill_id FROM skills WHERE lower(name) = lower($1)",
+                        [skill.name]
+                    );
                     if (existing.rows.length > 0) {
                         actualSkillId = existing.rows[0].skill_id;
                     } else {
-                        // Insert new custom skill into the skills table
-                        const newSkill = await client.query(`
+                        const newSkill = await client.query(
+                            `
                             INSERT INTO skills (name, skill_type, status, created_by)
                             VALUES ($1, 'USER', 'APPROVED', $2)
                             RETURNING skill_id
-                        `, [skill.name, userId]);
+                            `,
+                            [skill.name, userId]
+                        );
                         actualSkillId = newSkill.rows[0].skill_id;
                     }
                 }
 
-                // Safely insert into user_skills mapping
-                await client.query(`
+                await client.query(
+                    `
                     INSERT INTO user_skills (user_id, skill_id, skill_type) 
                     VALUES ($1, $2, $3)
                     ON CONFLICT (user_id, skill_id, skill_type) DO NOTHING
-                `, [userId, actualSkillId, skillType]);
+                    `,
+                    [userId, actualSkillId, skillType]
+                );
             }
         };
 
-        // 3. Process Skills
-        await processSkills(teachSkills, 'TEACH');
-        await processSkills(learnSkills, 'LEARN');
+        await processSkills(teachSkills, "TEACH");
+        await processSkills(learnSkills, "LEARN");
 
-        await client.query('COMMIT');
+        await client.query("COMMIT");
         res.json({ success: true, message: "Profile setup complete" });
-
     } catch (error) {
-        await client.query('ROLLBACK');
+        await client.query("ROLLBACK");
         console.error("Onboarding error:", error);
         res.status(500).json({ success: false, message: error.message || "Failed to save profile" });
     } finally {
         client.release();
+    }
+});
+
+// ==================================================
+// USER PROFILE MODULE (IDENTITY, AVATAR, SKILLS, AVAILABILITY)
+// ==================================================
+
+// GET /api/profile/me - Full profile, stats, skills, availability, & activity summary
+app.get("/api/profile/me", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) {
+            return res.status(404).json({ success: false, message: "User record not found" });
+        }
+
+        const [profileRes, skillsRes, availRes, bookingsRes, peersRes, reviewsRes] = await Promise.all([
+            pool.query(
+                `SELECT up.*, u.email, u.phone_number, u.image AS auth_image, u.created_at AS member_since
+                 FROM users u
+                 LEFT JOIN user_profiles up ON up.user_id = u.id
+                 WHERE u.id = $1`,
+                [userId]
+            ),
+            pool.query(
+                `SELECT us.id, us.skill_id, us.skill_type, s.name, s.status
+                 FROM user_skills us
+                 JOIN skills s ON us.skill_id = s.skill_id
+                 WHERE us.user_id = $1
+                 ORDER BY s.name ASC`,
+                [userId]
+            ),
+            pool.query(
+                `SELECT availability_id, day_of_week,
+                        to_char(start_time, 'HH24:MI') AS start_time,
+                        to_char(end_time, 'HH24:MI') AS end_time,
+                        is_available
+                 FROM availability
+                 WHERE user_id = $1
+                 ORDER BY day_of_week ASC, start_time ASC`,
+                [userId]
+            ),
+            pool.query(
+                `SELECT 
+                    COUNT(*) FILTER (WHERE teacher_id = $1) AS total_teaching_sessions,
+                    COUNT(*) FILTER (WHERE learner_id = $1) AS total_learning_sessions,
+                    COUNT(*) FILTER (WHERE status = 'COMPLETED' AND (teacher_id = $1 OR learner_id = $1)) AS completed_sessions
+                 FROM bookings`,
+                [userId]
+            ),
+            // Peer network: other users who teach what I want to learn OR learn what I teach
+            pool.query(
+                `SELECT DISTINCT up.user_id, up.full_name, up.username, up.city, up.profile_image_url, up.teaching_rating,
+                        (SELECT s.name FROM user_skills us2 JOIN skills s ON s.skill_id = us2.skill_id 
+                         WHERE us2.user_id = up.user_id AND us2.skill_type = 'TEACH' LIMIT 1) AS primary_skill
+                 FROM user_profiles up
+                 WHERE up.user_id <> $1
+                 ORDER BY up.teaching_rating DESC NULLS LAST
+                 LIMIT 6`,
+                [userId]
+            ),
+            pool.query(
+                `SELECT r.review_id, r.rating, r.comment, r.created_at,
+                        up.full_name AS reviewer_name, up.profile_image_url AS reviewer_avatar
+                 FROM reviews r
+                 LEFT JOIN user_profiles up ON up.user_id = r.reviewer_id
+                 WHERE r.reviewee_id = $1
+                 ORDER BY r.created_at DESC
+                 LIMIT 5`,
+                [userId]
+            ),
+        ]);
+
+        const raw = profileRes.rows[0] || {};
+        const stats = bookingsRes.rows[0] || {};
+
+        res.json({
+            success: true,
+            profile: {
+                user_id: userId,
+                full_name: raw.full_name || "",
+                username: raw.username || "",
+                bio: raw.bio || "",
+                city: raw.city || "",
+                profile_image_url: raw.profile_image_url || raw.auth_image || "svg:Afterclap.svg",
+                email: raw.email || "",
+                phone_number: raw.phone_number || "",
+                member_since: raw.member_since,
+                teaching_rating: Number(raw.teaching_rating || 0),
+                learning_rating: Number(raw.learning_rating || 0),
+                teaching_review_count: Number(raw.teaching_review_count || 0),
+                learning_review_count: Number(raw.learning_review_count || 0),
+            },
+            stats: {
+                teaching_sessions: Number(stats.total_teaching_sessions || 0),
+                learning_sessions: Number(stats.total_learning_sessions || 0),
+                completed_sessions: Number(stats.completed_sessions || 0),
+            },
+            teachSkills: skillsRes.rows.filter((s) => s.skill_type === "TEACH"),
+            learnSkills: skillsRes.rows.filter((s) => s.skill_type === "LEARN"),
+            availability: availRes.rows,
+            suggestedPeers: peersRes.rows,
+            recentReviews: reviewsRes.rows,
+        });
+    } catch (error) {
+        console.error("GET /api/profile/me error:", error);
+        res.status(500).json({ success: false, message: "Failed to load profile" });
+    }
+});
+
+// PATCH /api/profile/me - Update identity, bio, city, and SVG character avatar
+app.patch("/api/profile/me", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { full_name, username, city, bio, profile_image_url } = req.body;
+        if (!full_name || !full_name.trim()) {
+            return res.status(400).json({ success: false, message: "Full name is required." });
+        }
+
+        const cleanUsername = username
+            ? username.trim().toLowerCase().replace(/[^a-z0-9_]/g, "")
+            : null;
+
+        const { rows } = await pool.query(
+            `INSERT INTO user_profiles (user_id, full_name, username, city, bio, profile_image_url)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (user_id) DO UPDATE SET
+               full_name = EXCLUDED.full_name,
+               username = EXCLUDED.username,
+               city = EXCLUDED.city,
+               bio = EXCLUDED.bio,
+               profile_image_url = COALESCE(EXCLUDED.profile_image_url, user_profiles.profile_image_url),
+               updated_at = NOW()
+             RETURNING *`,
+            [
+                userId,
+                full_name.trim(),
+                cleanUsername || null,
+                city?.trim() || "",
+                bio?.trim() || "",
+                profile_image_url || null,
+            ]
+        );
+
+        res.json({ success: true, profile: rows[0] });
+    } catch (error) {
+        if (error.code === "23505") {
+            return res.status(409).json({ success: false, message: "That username is already taken." });
+        }
+        console.error("PATCH /api/profile/me error:", error);
+        res.status(500).json({ success: false, message: "Failed to update profile" });
+    }
+});
+
+// POST /api/profile/skills - Add TEACH or LEARN skill (existing or custom)
+app.post("/api/profile/skills", requireAuth, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const userId = await getLocalUserId(client, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { skill_id, name, skill_type } = req.body;
+        if (!["TEACH", "LEARN"].includes(skill_type)) {
+            return res.status(400).json({ success: false, message: "skill_type must be TEACH or LEARN" });
+        }
+
+        await client.query("BEGIN");
+        let resolvedSkillId = skill_id;
+
+        if (!resolvedSkillId && name?.trim()) {
+            const cleanName = name.trim();
+            const existing = await client.query(
+                "SELECT skill_id FROM skills WHERE lower(name) = lower($1) LIMIT 1",
+                [cleanName]
+            );
+            if (existing.rows.length > 0) {
+                resolvedSkillId = existing.rows[0].skill_id;
+            } else {
+                const created = await client.query(
+                    `INSERT INTO skills (name, skill_type, status, created_by)
+                     VALUES ($1, 'USER', 'APPROVED', $2)
+                     RETURNING skill_id`,
+                    [cleanName, userId]
+                );
+                resolvedSkillId = created.rows[0].skill_id;
+            }
+        }
+
+        if (!resolvedSkillId) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ success: false, message: "Valid skill_id or skill name is required." });
+        }
+
+        await client.query(
+            `INSERT INTO user_skills (user_id, skill_id, skill_type)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (user_id, skill_id, skill_type) DO NOTHING`,
+            [userId, resolvedSkillId, skill_type]
+        );
+
+        await client.query("COMMIT");
+        res.status(201).json({ success: true, skill_id: resolvedSkillId });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        console.error("POST /api/profile/skills error:", error);
+        res.status(500).json({ success: false, message: "Failed to add skill" });
+    } finally {
+        client.release();
+    }
+});
+
+// DELETE /api/profile/skills/:id
+app.delete("/api/profile/skills/:id", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        await pool.query("DELETE FROM user_skills WHERE id = $1 AND user_id = $2", [req.params.id, userId]);
+        res.json({ success: true });
+    } catch (error) {
+        console.error("DELETE /api/profile/skills error:", error);
+        res.status(500).json({ success: false, message: "Failed to remove skill" });
+    }
+});
+
+// POST /api/profile/availability - Add weekly availability slot
+app.post("/api/profile/availability", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { day_of_week, start_time, end_time } = req.body;
+        const day = Number(day_of_week);
+
+        if (!Number.isInteger(day) || day < 0 || day > 6) {
+            return res.status(400).json({ success: false, message: "day_of_week must be 0–6." });
+        }
+        if (!start_time || !end_time || end_time <= start_time) {
+            return res.status(400).json({ success: false, message: "End time must be after start time." });
+        }
+
+        const overlap = await pool.query(
+            `SELECT 1 FROM availability
+             WHERE user_id = $1 AND day_of_week = $2
+               AND start_time < $4::time AND end_time > $3::time`,
+            [userId, day, start_time, end_time]
+        );
+        if (overlap.rows.length > 0) {
+            return res.status(409).json({ success: false, message: "Overlaps with an existing slot on that day." });
+        }
+
+        const { rows } = await pool.query(
+            `INSERT INTO availability (user_id, day_of_week, start_time, end_time, is_available)
+             VALUES ($1, $2, $3::time, $4::time, true)
+             RETURNING availability_id, day_of_week,
+                       to_char(start_time, 'HH24:MI') AS start_time,
+                       to_char(end_time, 'HH24:MI') AS end_time,
+                       is_available`,
+            [userId, day, start_time, end_time]
+        );
+
+        res.status(201).json({ success: true, slot: rows[0] });
+    } catch (error) {
+        console.error("POST /api/profile/availability error:", error);
+        res.status(500).json({ success: false, message: "Failed to add availability slot" });
+    }
+});
+
+// DELETE /api/profile/availability/:availabilityId
+app.delete("/api/profile/availability/:availabilityId", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        await pool.query(
+            "DELETE FROM availability WHERE availability_id = $1 AND user_id = $2",
+            [req.params.availabilityId, userId]
+        );
+        res.json({ success: true });
+    } catch (error) {
+        console.error("DELETE /api/profile/availability error:", error);
+        res.status(500).json({ success: false, message: "Failed to delete availability slot" });
     }
 });
 
@@ -188,8 +486,7 @@ app.get("/api/me", requireAuth, async (req, res) => {
     try {
         const firebaseUser = req.firebaseUser;
         const firebaseUid = firebaseUser.uid;
-        
-        // Check if user already exists in our database
+
         const existingUser = await pool.query(
             `SELECT * FROM users WHERE firebase_uid = $1 LIMIT 1`,
             [firebaseUid]
@@ -198,21 +495,26 @@ app.get("/api/me", requireAuth, async (req, res) => {
         if (existingUser.rows.length > 0) {
             const user = existingUser.rows[0];
 
-            // Check if profile exists
-            const profileRes = await pool.query('SELECT profile_id FROM user_profiles WHERE user_id = $1 LIMIT 1', [user.id]);
+            const profileRes = await pool.query(
+                "SELECT profile_id, profile_image_url, full_name, username FROM user_profiles WHERE user_id = $1 LIMIT 1",
+                [user.id]
+            );
             const hasProfile = profileRes.rows.length > 0;
 
             return res.json({
                 success: true,
-                user: { ...user, hasProfile },
+                user: {
+                    ...user,
+                    hasProfile,
+                    profile: profileRes.rows[0] || null,
+                },
                 firebaseUser,
             });
         }
 
-        // Create local user if they don't exist
         const phoneNumber = firebaseUser.phone_number || null;
         const email = firebaseUser.email || null;
-        const name = firebaseUser.name || email?.split('@')[0] || "Gyaan2Gain User";
+        const name = firebaseUser.name || email?.split("@")[0] || "Gyaan2Gain User";
         const image = firebaseUser.picture || null;
 
         const newUser = await pool.query(
@@ -226,10 +528,10 @@ app.get("/api/me", requireAuth, async (req, res) => {
             [
                 firebaseUid,
                 phoneNumber,
-                Boolean(phoneNumber), 
+                Boolean(phoneNumber),
                 name,
                 email,
-                Boolean(email), 
+                Boolean(email),
                 image,
             ]
         );
@@ -240,7 +542,6 @@ app.get("/api/me", requireAuth, async (req, res) => {
             user: { ...newUser.rows[0], hasProfile: false },
             firebaseUser,
         });
-
     } catch (error) {
         console.error("Current user error:", error);
         return res.status(500).json({ success: false, message: "Failed to get or create user" });
