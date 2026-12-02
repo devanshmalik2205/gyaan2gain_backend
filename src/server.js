@@ -113,7 +113,73 @@ app.get("/api/skills", async (req, res) => {
         res.status(500).json({ success: false, message: "Failed to fetch skills" });
     }
 });
+// ==================================================
+// SERVICE LISTINGS (DISCOVER FEED)
+// ==================================================
 
+// GET /api/listings?category=Technology&search=react&trialOnly=true&limit=24&offset=0
+app.get("/api/listings", async (req, res) => {
+    try {
+        const { category, search, trialOnly } = req.query;
+        const limit = Math.min(Number(req.query.limit) || 24, 100);
+        const offset = Math.max(Number(req.query.offset) || 0, 0);
+
+        const params = [];
+        const conditions = ["sl.status = 'ACTIVE'"];
+
+        if (category && category !== "All Categories") {
+            params.push(category);
+            conditions.push(`COALESCE(c.name, 'Other') = $${params.length}`);
+        }
+
+        if (search && search.trim()) {
+            params.push(`%${search.trim()}%`);
+            conditions.push(
+                `(sl.title ILIKE $${params.length} OR sl.description ILIKE $${params.length} OR s.name ILIKE $${params.length})`
+            );
+        }
+
+        if (trialOnly === "true") {
+            conditions.push("sl.trial_available = true");
+        }
+
+        params.push(limit, offset);
+
+        const { rows } = await pool.query(
+            `SELECT
+                sl.listing_id,
+                sl.provider_id,
+                sl.skill_id,
+                sl.title,
+                sl.description,
+                sl.pricing_type,
+                sl.price,
+                sl.trial_available,
+                sl.status,
+                s.name AS skill_name,
+                COALESCE(c.name, 'Other') AS category_name,
+                up.full_name AS provider_name,
+                up.username AS provider_username,
+                up.city AS provider_city,
+                up.profile_image_url AS provider_avatar,
+                up.teaching_rating,
+                up.teaching_review_count
+             FROM service_listings sl
+             JOIN skills s ON sl.skill_id = s.skill_id
+             LEFT JOIN categories c ON s.category_id = c.category_id
+             LEFT JOIN user_profiles up ON sl.provider_id = up.user_id
+             WHERE ${conditions.join(" AND ")}
+             ORDER BY sl.created_at DESC
+             LIMIT $${params.length - 1} OFFSET $${params.length}`,
+            params
+        );
+
+        res.json({ success: true, listings: rows });
+    } catch (error) {
+        console.error("GET /api/listings error:", error);
+        res.status(500).json({ success: false, message: "Failed to load service listings" });
+    }
+});
 // ==================================================
 // ONBOARDING (PROFILE & SKILLS SETUP)
 // ==================================================
