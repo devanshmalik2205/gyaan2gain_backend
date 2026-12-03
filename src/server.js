@@ -6,6 +6,7 @@ import { initializeApp, cert, getApps } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 
 import { pool } from "./db.js";
+import moderationRoutes, { isAuthorizedAdmin } from "./routes/moderation.js";
 
 dotenv.config();
 
@@ -1310,6 +1311,11 @@ app.patch("/api/notifications/read-all", requireAuth, async (req, res) => {
 });
 
 // ==================================================
+// STAGE 4: SAFETY REPORTING & ADMIN MODERATION
+// ==================================================
+app.use("/api", requireAuth, moderationRoutes);
+
+// ==================================================
 // CURRENT USER
 // ==================================================
 
@@ -1317,6 +1323,7 @@ app.get("/api/me", requireAuth, async (req, res) => {
     try {
         const firebaseUser = req.firebaseUser;
         const firebaseUid = firebaseUser.uid;
+        const isAdmin = isAuthorizedAdmin(firebaseUser);
 
         const existingUser = await pool.query(
             `SELECT * FROM users WHERE firebase_uid = $1 LIMIT 1`,
@@ -1336,6 +1343,7 @@ app.get("/api/me", requireAuth, async (req, res) => {
                 success: true,
                 user: {
                     ...user,
+                    isAdmin,
                     hasProfile,
                     profile: profileRes.rows[0] || null,
                 },
@@ -1370,7 +1378,7 @@ app.get("/api/me", requireAuth, async (req, res) => {
         return res.status(201).json({
             success: true,
             message: "User created",
-            user: { ...newUser.rows[0], hasProfile: false },
+            user: { ...newUser.rows[0], isAdmin, hasProfile: false },
             firebaseUser,
         });
     } catch (error) {
