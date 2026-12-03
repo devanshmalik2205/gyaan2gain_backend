@@ -711,7 +711,20 @@ app.patch("/api/listings/:id", requireAuth, async (req, res) => {
 // STAGE 2: BOOKINGS & 48-HOUR TRIAL WORKFLOW (FR-29 TO FR-42)
 // ==================================================
 
-// GET /api/bookings - All bookings where user is learner OR teacher
+// Helper to insert an in-app notification safely
+async function createNotification(clientOrPool, userId, title, message, type = "BOOKING") {
+    try {
+        await clientOrPool.query(
+            `INSERT INTO notifications (user_id, title, message, notification_type)
+             VALUES ($1, $2, $3, $4)`,
+            [userId, title, message, type]
+        );
+    } catch (err) {
+        console.warn("Notification insert skipped:", err.message);
+    }
+}
+
+// GET /api/bookings - All bookings where user is learner OR teacher, with payment & review state
 app.get("/api/bookings", requireAuth, async (req, res) => {
     try {
         const userId = await getLocalUserId(pool, req.firebaseUser.uid);
@@ -723,6 +736,33 @@ app.get("/api/bookings", requireAuth, async (req, res) => {
             SET status = 'EXPIRED'
             WHERE status IN ('PENDING', 'ACTIVE') AND trial_end <= NOW()
         `);
+
+        // Auto-complete active sessions whose end_time has elapsed & notify both participants
+        const expiredSessions = await pool.query(
+            `UPDATE bookings
+             SET status = 'COMPLETED', updated_at = NOW()
+             WHERE status IN ('ACCEPTED', 'ACTIVE')
+               AND end_time IS NOT NULL
+               AND end_time <= NOW()
+             RETURNING booking_id, learner_id, teacher_id`
+        );
+
+        for (const row of expiredSessions.rows) {
+            await createNotification(
+                pool,
+                row.teacher_id,
+                "Session Timer Ended · Action Required",
+                "Your mentoring session has finished! Please confirm payment received and rate your learner.",
+                "SETTLEMENT"
+            );
+            await createNotification(
+                pool,
+                row.learner_id,
+                "Session Timer Ended · Action Required",
+                "Your learning session has finished! Please record your UPI/Cash payment and rate your mentor.",
+                "SETTLEMENT"
+            );
+        }
 
         const { rows } = await pool.query(
             `SELECT
@@ -749,7 +789,16 @@ app.get("/api/bookings", requireAuth, async (req, res) => {
                 bt.trial_id,
                 bt.trial_start,
                 bt.trial_end,
-                bt.status AS trial_status
+                bt.status AS trial_status,
+                p.payment_id,
+                p.actual_amount,
+                p.payment_method,
+                p.payment_status,
+                p.confirmed_by AS payment_confirmed_by,
+                EXISTS (
+                    SELECT 1 FROM reviews r
+                    WHERE r.booking_id = b.booking_id AND r.reviewer_id = $1
+                ) AS has_reviewed
              FROM bookings b
              JOIN service_listings sl ON b.listing_id = sl.listing_id
              JOIN skills s ON sl.skill_id = s.skill_id
@@ -759,6 +808,7 @@ app.get("/api/bookings", requireAuth, async (req, res) => {
              JOIN users tu ON b.teacher_id = tu.id
              LEFT JOIN user_profiles tp ON b.teacher_id = tp.user_id
              LEFT JOIN booking_trials bt ON b.booking_id = bt.booking_id
+             LEFT JOIN payments p ON b.booking_id = p.booking_id
              WHERE b.learner_id = $1 OR b.teacher_id = $1
              ORDER BY b.created_at DESC`,
             [userId]
@@ -786,7 +836,7 @@ app.post("/api/bookings", requireAuth, async (req, res) => {
         await client.query("BEGIN");
 
         const listingRes = await client.query(
-            `SELECT listing_id, provider_id, price, trial_available, status
+            `SELECT listing_id, provider_id, title, price, trial_available, status
              FROM service_listings
              WHERE listing_id = $1 LIMIT 1`,
             [listing_id]
@@ -804,13 +854,11 @@ app.post("/api/bookings", requireAuth, async (req, res) => {
             return res.status(400).json({ success: false, message: "This listing is currently paused." });
         }
 
-        // BR-02: Prevent self-booking
         if (listing.provider_id === learnerId) {
             await client.query("ROLLBACK");
             return res.status(400).json({ success: false, message: "You cannot book your own service listing." });
         }
 
-        // FR-42: Prevent trial if listing does not allow trials
         if (booking_type === "TRIAL" && !listing.trial_available) {
             await client.query("ROLLBACK");
             return res.status(400).json({ success: false, message: "48-hour trial is not enabled on this listing." });
@@ -835,7 +883,6 @@ app.post("/api/bookings", requireAuth, async (req, res) => {
 
         const booking = bookingRes.rows[0];
 
-        // FR-37 & BR-03: Create 48-hour trial record if TRIAL selected
         if (booking_type === "TRIAL") {
             await client.query(
                 `INSERT INTO booking_trials (booking_id, trial_start, trial_end, status)
@@ -843,6 +890,14 @@ app.post("/api/bookings", requireAuth, async (req, res) => {
                 [booking.booking_id]
             );
         }
+
+        await createNotification(
+            client,
+            listing.provider_id,
+            "New Session Request",
+            `You received a ${booking_type === "TRIAL" ? "48h Trial" : "Standard"} request for "${listing.title}".`,
+            "BOOKING_REQUEST"
+        );
 
         await client.query("COMMIT");
         res.status(201).json({ success: true, booking });
@@ -855,18 +910,24 @@ app.post("/api/bookings", requireAuth, async (req, res) => {
     }
 });
 
-// PATCH /api/bookings/:id/status - Role-aware lifecycle & 48h trial transitions
+// PATCH /api/bookings/:id/status - Role-aware lifecycle, live session timers & 48h trial transitions
 app.patch("/api/bookings/:id/status", requireAuth, async (req, res) => {
     const client = await pool.connect();
     try {
         const userId = await getLocalUserId(client, req.firebaseUser.uid);
         if (!userId) return res.status(404).json({ success: false, message: "User not found" });
 
-        const { action } = req.body; // 'ACCEPT' | 'REJECT' | 'CONTINUE_TRIAL' | 'CANCEL' | 'COMPLETE'
+        // action: 'ACCEPT' | 'REJECT' | 'START_SESSION' | 'CONTINUE_TRIAL' | 'CANCEL' | 'COMPLETE'
+        const { action, duration_minutes } = req.body;
+        const mins = Math.max(1, Math.min(Number(duration_minutes) || 60, 480));
+
         await client.query("BEGIN");
 
         const existing = await client.query(
-            `SELECT * FROM bookings WHERE booking_id = $1 LIMIT 1`,
+            `SELECT b.*, sl.title AS listing_title
+             FROM bookings b
+             JOIN service_listings sl ON sl.listing_id = b.listing_id
+             WHERE b.booking_id = $1 LIMIT 1`,
             [req.params.id]
         );
         if (existing.rows.length === 0) {
@@ -884,6 +945,8 @@ app.patch("/api/bookings/:id/status", requireAuth, async (req, res) => {
         }
 
         let nextStatus = bk.status;
+        let updatedQuery = `UPDATE bookings SET status = $1, updated_at = NOW() WHERE booking_id = $2 RETURNING *`;
+        let updatedParams = [nextStatus, bk.booking_id];
 
         if (action === "ACCEPT") {
             if (!isTeacher) throw new Error("Only the mentor can accept a booking request.");
@@ -895,26 +958,80 @@ app.patch("/api/bookings/:id/status", requireAuth, async (req, res) => {
                      WHERE booking_id = $1`,
                     [bk.booking_id]
                 );
+                updatedParams = [nextStatus, bk.booking_id];
+                await createNotification(
+                    client,
+                    bk.learner_id,
+                    "48-Hour Trial Started!",
+                    `Your 48h trial for "${bk.listing_title}" is now live.`,
+                    "TRIAL_ACTIVE"
+                );
             } else {
-                nextStatus = "ACCEPTED";
+                // Start live session timer immediately upon acceptance
+                nextStatus = "ACTIVE";
+                updatedQuery = `
+                    UPDATE bookings
+                    SET status = $1,
+                        start_time = NOW(),
+                        end_time = NOW() + ($3 || ' minutes')::interval,
+                        updated_at = NOW()
+                    WHERE booking_id = $2
+                    RETURNING *`;
+                updatedParams = [nextStatus, bk.booking_id, String(mins)];
+                await createNotification(
+                    client,
+                    bk.learner_id,
+                    "Session Started!",
+                    `Your mentor accepted and started "${bk.listing_title}". Live session timer is running.`,
+                    "SESSION_ACTIVE"
+                );
             }
+        } else if (action === "START_SESSION") {
+            nextStatus = "ACTIVE";
+            updatedQuery = `
+                UPDATE bookings
+                SET status = $1,
+                    start_time = NOW(),
+                    end_time = NOW() + ($3 || ' minutes')::interval,
+                    updated_at = NOW()
+                WHERE booking_id = $2
+                RETURNING *`;
+            updatedParams = [nextStatus, bk.booking_id, String(mins)];
         } else if (action === "REJECT") {
             if (!isTeacher) throw new Error("Only the mentor can decline a request.");
             nextStatus = "REJECTED";
+            updatedParams = [nextStatus, bk.booking_id];
             if (bk.booking_type === "TRIAL") {
                 await client.query(
                     `UPDATE booking_trials SET status = 'CANCELLED', cancelled_at = NOW() WHERE booking_id = $1`,
                     [bk.booking_id]
                 );
             }
+            await createNotification(
+                client,
+                bk.learner_id,
+                "Booking Declined",
+                `The mentor could not accept your request for "${bk.listing_title}".`,
+                "BOOKING_REJECTED"
+            );
         } else if (action === "CONTINUE_TRIAL") {
-            nextStatus = "ACCEPTED";
+            nextStatus = "ACTIVE";
             await client.query(
                 `UPDATE booking_trials SET status = 'CONTINUED', continued_at = NOW() WHERE booking_id = $1`,
                 [bk.booking_id]
             );
+            updatedQuery = `
+                UPDATE bookings
+                SET status = $1,
+                    start_time = NOW(),
+                    end_time = NOW() + ($3 || ' minutes')::interval,
+                    updated_at = NOW()
+                WHERE booking_id = $2
+                RETURNING *`;
+            updatedParams = [nextStatus, bk.booking_id, String(mins)];
         } else if (action === "CANCEL") {
             nextStatus = "CANCELLED";
+            updatedParams = [nextStatus, bk.booking_id];
             if (bk.booking_type === "TRIAL") {
                 await client.query(
                     `UPDATE booking_trials SET status = 'CANCELLED', cancelled_at = NOW() WHERE booking_id = $1`,
@@ -923,14 +1040,35 @@ app.patch("/api/bookings/:id/status", requireAuth, async (req, res) => {
             }
         } else if (action === "COMPLETE") {
             nextStatus = "COMPLETED";
+            updatedQuery = `
+                UPDATE bookings
+                SET status = $1,
+                    end_time = COALESCE(LEAST(end_time, NOW()), NOW()),
+                    updated_at = NOW()
+                WHERE booking_id = $2
+                RETURNING *`;
+            updatedParams = [nextStatus, bk.booking_id];
+
+            // Notify BOTH participants with role-specific payment & rating prompts
+            await createNotification(
+                client,
+                bk.teacher_id,
+                "Session Completed · Confirm Payment & Rate Learner",
+                `"${bk.listing_title}" is complete. Confirm offline UPI/Cash receipt and leave a review for your learner.`,
+                "SETTLEMENT"
+            );
+            await createNotification(
+                client,
+                bk.learner_id,
+                "Session Completed · Log Payment & Rate Mentor",
+                `"${bk.listing_title}" is complete. Record your UPI/Cash payment and rate your mentor.`,
+                "SETTLEMENT"
+            );
         } else {
             throw new Error("Unsupported booking action.");
         }
 
-        const updated = await client.query(
-            `UPDATE bookings SET status = $1, updated_at = NOW() WHERE booking_id = $2 RETURNING *`,
-            [nextStatus, bk.booking_id]
-        );
+        const updated = await client.query(updatedQuery, updatedParams);
 
         await client.query("COMMIT");
         res.json({ success: true, booking: updated.rows[0] });
@@ -940,6 +1078,234 @@ app.patch("/api/bookings/:id/status", requireAuth, async (req, res) => {
         res.status(400).json({ success: false, message: error.message || "Failed to update booking" });
     } finally {
         client.release();
+    }
+});
+
+// ==================================================
+// STAGE 3: OFFLINE PAYMENT RECORDING & TWO-WAY REVIEWS (FR-43 TO FR-53)
+// ==================================================
+
+// POST /api/bookings/:id/payment - Record & confirm offline UPI / CASH payment
+app.post("/api/bookings/:id/payment", requireAuth, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const userId = await getLocalUserId(client, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { actual_amount, payment_method } = req.body;
+        const validMethods = ["CASH", "UPI", "OTHER"];
+        if (!validMethods.includes(payment_method)) {
+            return res.status(400).json({ success: false, message: "Payment method must be UPI, CASH, or OTHER." });
+        }
+
+        const numericActual = Number(actual_amount ?? 0);
+        if (Number.isNaN(numericActual) || numericActual < 0) {
+            return res.status(400).json({ success: false, message: "Actual amount must be 0 or greater." });
+        }
+
+        await client.query("BEGIN");
+
+        const bkRes = await client.query(
+            `SELECT b.*, sl.title AS listing_title
+             FROM bookings b
+             JOIN service_listings sl ON sl.listing_id = b.listing_id
+             WHERE b.booking_id = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (bkRes.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ success: false, message: "Booking not found." });
+        }
+
+        const bk = bkRes.rows[0];
+        if (bk.learner_id !== userId && bk.teacher_id !== userId) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({ success: false, message: "Unauthorized for this booking." });
+        }
+
+        const { rows } = await client.query(
+            `INSERT INTO payments (
+                booking_id, expected_amount, actual_amount, payment_method, payment_status, confirmed_by, confirmed_at
+             )
+             VALUES ($1, $2, $3, $4, 'CONFIRMED', $5, NOW())
+             ON CONFLICT (booking_id) DO UPDATE SET
+                actual_amount = EXCLUDED.actual_amount,
+                payment_method = EXCLUDED.payment_method,
+                payment_status = 'CONFIRMED',
+                confirmed_by = EXCLUDED.confirmed_by,
+                confirmed_at = NOW(),
+                updated_at = NOW()
+             RETURNING *`,
+            [bk.booking_id, bk.expected_amount, numericActual, payment_method, userId]
+        );
+
+        const otherPartyId = bk.teacher_id === userId ? bk.learner_id : bk.teacher_id;
+        await createNotification(
+            client,
+            otherPartyId,
+            "Offline Payment Confirmed",
+            `₹${numericActual} (${payment_method}) was confirmed for "${bk.listing_title}".`,
+            "PAYMENT_CONFIRMED"
+        );
+
+        await client.query("COMMIT");
+        res.status(201).json({ success: true, payment: rows[0] });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        console.error("POST /api/bookings/:id/payment error:", error);
+        res.status(500).json({ success: false, message: "Failed to record offline payment" });
+    } finally {
+        client.release();
+    }
+});
+
+// POST /api/bookings/:id/review - Two-way rating & review with reputation recalculation
+app.post("/api/bookings/:id/review", requireAuth, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const reviewerId = await getLocalUserId(client, req.firebaseUser.uid);
+        if (!reviewerId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const rating = Number(req.body.rating);
+        const comment = req.body.comment?.trim() || "";
+
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+            return res.status(400).json({ success: false, message: "Rating must be an integer between 1 and 5." });
+        }
+
+        await client.query("BEGIN");
+
+        const bkRes = await client.query(
+            `SELECT * FROM bookings WHERE booking_id = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (bkRes.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ success: false, message: "Booking not found." });
+        }
+
+        const bk = bkRes.rows[0];
+        if (bk.status !== "COMPLETED") {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ success: false, message: "Reviews can only be submitted after session completion." });
+        }
+
+        const isTeacher = bk.teacher_id === reviewerId;
+        const isLearner = bk.learner_id === reviewerId;
+        if (!isTeacher && !isLearner) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({ success: false, message: "Not authorized to review this booking." });
+        }
+
+        const revieweeId = isTeacher ? bk.learner_id : bk.teacher_id;
+
+        const { rows } = await client.query(
+            `INSERT INTO reviews (booking_id, reviewer_id, reviewee_id, rating, comment)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING *`,
+            [bk.booking_id, reviewerId, revieweeId, rating, comment]
+        );
+
+        // Recalculate teaching_rating (if learner reviewed teacher) or learning_rating (if teacher reviewed learner)
+        if (isLearner) {
+            await client.query(
+                `UPDATE user_profiles
+                 SET teaching_rating = COALESCE((
+                        SELECT ROUND(AVG(r.rating)::numeric, 2)
+                        FROM reviews r
+                        JOIN bookings b2 ON r.booking_id = b2.booking_id
+                        WHERE r.reviewee_id = $1 AND b2.teacher_id = $1
+                     ), 0),
+                     teaching_review_count = (
+                        SELECT COUNT(*)
+                        FROM reviews r
+                        JOIN bookings b2 ON r.booking_id = b2.booking_id
+                        WHERE r.reviewee_id = $1 AND b2.teacher_id = $1
+                     ),
+                     updated_at = NOW()
+                 WHERE user_id = $1`,
+                [revieweeId]
+            );
+        } else {
+            await client.query(
+                `UPDATE user_profiles
+                 SET learning_rating = COALESCE((
+                        SELECT ROUND(AVG(r.rating)::numeric, 2)
+                        FROM reviews r
+                        JOIN bookings b2 ON r.booking_id = b2.booking_id
+                        WHERE r.reviewee_id = $1 AND b2.learner_id = $1
+                     ), 0),
+                     learning_review_count = (
+                        SELECT COUNT(*)
+                        FROM reviews r
+                        JOIN bookings b2 ON r.booking_id = b2.booking_id
+                        WHERE r.reviewee_id = $1 AND b2.learner_id = $1
+                     ),
+                     updated_at = NOW()
+                 WHERE user_id = $1`,
+                [revieweeId]
+            );
+        }
+
+        await createNotification(
+            client,
+            revieweeId,
+            `New ${rating}★ Review Received`,
+            comment ? `“${comment}”` : `You received a ${rating}-star rating from your recent session.`,
+            "REVIEW"
+        );
+
+        await client.query("COMMIT");
+        res.status(201).json({ success: true, review: rows[0] });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        if (error.code === "23505") {
+            return res.status(409).json({ success: false, message: "You have already reviewed this session." });
+        }
+        console.error("POST /api/bookings/:id/review error:", error);
+        res.status(500).json({ success: false, message: "Failed to submit review" });
+    } finally {
+        client.release();
+    }
+});
+
+// ==================================================
+// IN-APP NOTIFICATIONS (FR-54 TO FR-57)
+// ==================================================
+
+app.get("/api/notifications", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { rows } = await pool.query(
+            `SELECT notification_id, title, message, notification_type, is_read, created_at
+             FROM notifications
+             WHERE user_id = $1
+             ORDER BY created_at DESC
+             LIMIT 25`,
+            [userId]
+        );
+        res.json({ success: true, notifications: rows });
+    } catch (error) {
+        console.error("GET /api/notifications error:", error);
+        res.status(500).json({ success: false, message: "Failed to fetch notifications" });
+    }
+});
+
+app.patch("/api/notifications/read-all", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        await pool.query(
+            `UPDATE notifications SET is_read = true WHERE user_id = $1 AND is_read = false`,
+            [userId]
+        );
+        res.json({ success: true });
+    } catch (error) {
+        console.error("PATCH /api/notifications/read-all error:", error);
+        res.status(500).json({ success: false, message: "Failed to mark notifications read" });
     }
 });
 
