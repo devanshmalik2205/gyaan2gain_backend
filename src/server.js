@@ -545,6 +545,474 @@ app.delete("/api/profile/availability/:availabilityId", requireAuth, async (req,
 });
 
 // ==================================================
+// SERVICE LISTINGS (DISCOVER FEED & PROVIDER MANAGEMENT)
+// ==================================================
+
+// GET /api/listings - Public/authenticated discovery feed with provider availability
+app.get("/api/listings", async (req, res) => {
+    try {
+        const { category, search, trialOnly } = req.query;
+        const params = [];
+        const conditions = [`sl.status = 'ACTIVE'`];
+
+        if (category && category !== "All" && category !== "All Categories") {
+            params.push(category);
+            conditions.push(`COALESCE(c.name, 'Other') = $${params.length}`);
+        }
+
+        if (trialOnly === "true") {
+            conditions.push(`sl.trial_available = true`);
+        }
+
+        if (search && search.trim() !== "") {
+            params.push(`%${search.trim()}%`);
+            conditions.push(
+                `(sl.title ILIKE $${params.length} OR sl.description ILIKE $${params.length} OR s.name ILIKE $${params.length} OR up.full_name ILIKE $${params.length})`
+            );
+        }
+
+        const query = `
+            SELECT
+                sl.listing_id,
+                sl.provider_id,
+                sl.skill_id,
+                sl.title,
+                sl.description,
+                sl.pricing_type,
+                sl.price,
+                sl.trial_available,
+                sl.status,
+                sl.created_at,
+                s.name AS skill_name,
+                COALESCE(c.name, 'Other') AS category_name,
+                COALESCE(up.full_name, u.name) AS provider_name,
+                up.username AS provider_username,
+                up.city AS provider_city,
+                up.bio AS provider_bio,
+                COALESCE(up.profile_image_url, u.image, 'svg:Afterclap.svg') AS provider_avatar,
+                COALESCE(up.teaching_rating, 0) AS teaching_rating,
+                COALESCE(up.teaching_review_count, 0) AS teaching_review_count,
+                COALESCE(
+                    (
+                        SELECT json_agg(
+                            json_build_object(
+                                'availability_id', a.availability_id,
+                                'day_of_week', a.day_of_week,
+                                'start_time', to_char(a.start_time, 'HH24:MI'),
+                                'end_time', to_char(a.end_time, 'HH24:MI')
+                            )
+                            ORDER BY a.day_of_week ASC, a.start_time ASC
+                        )
+                        FROM availability a
+                        WHERE a.user_id = sl.provider_id AND a.is_available = true
+                    ),
+                    '[]'::json
+                ) AS availability
+            FROM service_listings sl
+            JOIN users u ON sl.provider_id = u.id
+            JOIN skills s ON sl.skill_id = s.skill_id
+            LEFT JOIN categories c ON s.category_id = c.category_id
+            LEFT JOIN user_profiles up ON sl.provider_id = up.user_id
+            WHERE ${conditions.join(" AND ")}
+            ORDER BY sl.created_at DESC
+            LIMIT 100
+        `;
+
+        const { rows } = await pool.query(query, params);
+        res.json({ success: true, listings: rows });
+    } catch (error) {
+        console.error("GET /api/listings error:", error);
+        res.status(500).json({ success: false, message: "Failed to fetch service listings" });
+    }
+});
+
+// GET /api/listings/me - Logged-in provider's own listings
+app.get("/api/listings/me", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { rows } = await pool.query(
+            `SELECT sl.*, s.name AS skill_name, COALESCE(c.name, 'Other') AS category_name
+             FROM service_listings sl
+             JOIN skills s ON sl.skill_id = s.skill_id
+             LEFT JOIN categories c ON s.category_id = c.category_id
+             WHERE sl.provider_id = $1 AND sl.status <> 'DELETED'
+             ORDER BY sl.created_at DESC`,
+            [userId]
+        );
+        res.json({ success: true, listings: rows });
+    } catch (error) {
+        console.error("GET /api/listings/me error:", error);
+        res.status(500).json({ success: false, message: "Failed to fetch your listings" });
+    }
+});
+
+// POST /api/listings - Publish a new service listing (FR-16, FR-17)
+app.post("/api/listings", requireAuth, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const userId = await getLocalUserId(client, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { skill_id, custom_skill_name, title, description, pricing_type, price, trial_available } = req.body;
+
+        if (!title?.trim() || !description?.trim()) {
+            return res.status(400).json({ success: false, message: "Title and description are required." });
+        }
+
+        const validPricingTypes = ["PER_HOUR", "PER_SESSION", "PER_DAY", "FIXED"];
+        if (!validPricingTypes.includes(pricing_type)) {
+            return res.status(400).json({ success: false, message: "Invalid pricing_type." });
+        }
+
+        const numericPrice = Number(price ?? 0);
+        if (Number.isNaN(numericPrice) || numericPrice < 0) {
+            return res.status(400).json({ success: false, message: "Price must be 0 or greater." });
+        }
+
+        await client.query("BEGIN");
+        let resolvedSkillId = skill_id;
+
+        if (!resolvedSkillId && custom_skill_name?.trim()) {
+            const cleanName = custom_skill_name.trim();
+            const existing = await client.query(
+                "SELECT skill_id FROM skills WHERE lower(name) = lower($1) LIMIT 1",
+                [cleanName]
+            );
+            if (existing.rows.length > 0) {
+                resolvedSkillId = existing.rows[0].skill_id;
+            } else {
+                const createdSkill = await client.query(
+                    `INSERT INTO skills (name, skill_type, status, created_by)
+                     VALUES ($1, 'USER', 'APPROVED', $2)
+                     RETURNING skill_id`,
+                    [cleanName, userId]
+                );
+                resolvedSkillId = createdSkill.rows[0].skill_id;
+            }
+        }
+
+        if (!resolvedSkillId) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ success: false, message: "Please select or enter a skill." });
+        }
+
+        // Also ensure the skill is linked in user_skills as TEACH
+        await client.query(
+            `INSERT INTO user_skills (user_id, skill_id, skill_type)
+             VALUES ($1, $2, 'TEACH')
+             ON CONFLICT (user_id, skill_id, skill_type) DO NOTHING`,
+            [userId, resolvedSkillId]
+        );
+
+        const { rows } = await client.query(
+            `INSERT INTO service_listings (
+                provider_id, skill_id, title, description, pricing_type, price, trial_available, status
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'ACTIVE')
+             RETURNING *`,
+            [
+                userId,
+                resolvedSkillId,
+                title.trim(),
+                description.trim(),
+                pricing_type,
+                numericPrice,
+                Boolean(trial_available),
+            ]
+        );
+
+        await client.query("COMMIT");
+        res.status(201).json({ success: true, listing: rows[0] });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        console.error("POST /api/listings error:", error);
+        res.status(500).json({ success: false, message: "Failed to publish service listing" });
+    } finally {
+        client.release();
+    }
+});
+
+// PATCH /api/listings/:id - Edit listing or toggle ACTIVE / PAUSED status (FR-18, FR-19)
+app.patch("/api/listings/:id", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { title, description, pricing_type, price, trial_available, status } = req.body;
+
+        const { rows } = await pool.query(
+            `UPDATE service_listings
+             SET title = COALESCE($1, title),
+                 description = COALESCE($2, description),
+                 pricing_type = COALESCE($3, pricing_type),
+                 price = COALESCE($4, price),
+                 trial_available = COALESCE($5, trial_available),
+                 status = COALESCE($6, status),
+                 updated_at = NOW()
+             WHERE listing_id = $7 AND provider_id = $8
+             RETURNING *`,
+            [
+                title?.trim() || null,
+                description?.trim() || null,
+                pricing_type || null,
+                price !== undefined ? Number(price) : null,
+                typeof trial_available === "boolean" ? trial_available : null,
+                status || null,
+                req.params.id,
+                userId,
+            ]
+        );
+
+        if (rows.length === 0) {
+            return res.status(404).json({ success: false, message: "Listing not found or unauthorized" });
+        }
+
+        res.json({ success: true, listing: rows[0] });
+    } catch (error) {
+        console.error("PATCH /api/listings/:id error:", error);
+        res.status(500).json({ success: false, message: "Failed to update listing" });
+    }
+});
+
+// ==================================================
+// BOOKINGS & 48-HOUR TRIAL WORKFLOW (FR-29 TO FR-42)
+// ==================================================
+
+// GET /api/bookings - All bookings where user is learner OR teacher
+app.get("/api/bookings", requireAuth, async (req, res) => {
+    try {
+        const userId = await getLocalUserId(pool, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        // Auto-expire any trials that passed trial_end (FR-41)
+        await pool.query(`
+            UPDATE booking_trials
+            SET status = 'EXPIRED'
+            WHERE status IN ('PENDING', 'ACTIVE') AND trial_end <= NOW()
+        `);
+
+        const { rows } = await pool.query(
+            `SELECT
+                b.booking_id,
+                b.listing_id,
+                b.learner_id,
+                b.teacher_id,
+                b.booking_type,
+                b.status,
+                b.start_time,
+                b.end_time,
+                b.expected_amount,
+                b.learner_notes,
+                b.created_at,
+                CASE WHEN b.teacher_id = $1 THEN 'TEACHER' ELSE 'LEARNER' END AS role,
+                sl.title AS listing_title,
+                sl.pricing_type,
+                s.name AS skill_name,
+                COALESCE(c.name, 'Other') AS category_name,
+                COALESCE(lp.full_name, lu.name) AS learner_name,
+                COALESCE(lp.profile_image_url, lu.image, 'svg:Afterclap.svg') AS learner_avatar,
+                COALESCE(tp.full_name, tu.name) AS teacher_name,
+                COALESCE(tp.profile_image_url, tu.image, 'svg:Afterclap.svg') AS teacher_avatar,
+                bt.trial_id,
+                bt.trial_start,
+                bt.trial_end,
+                bt.status AS trial_status
+             FROM bookings b
+             JOIN service_listings sl ON b.listing_id = sl.listing_id
+             JOIN skills s ON sl.skill_id = s.skill_id
+             LEFT JOIN categories c ON s.category_id = c.category_id
+             JOIN users lu ON b.learner_id = lu.id
+             LEFT JOIN user_profiles lp ON b.learner_id = lp.user_id
+             JOIN users tu ON b.teacher_id = tu.id
+             LEFT JOIN user_profiles tp ON b.teacher_id = tp.user_id
+             LEFT JOIN booking_trials bt ON b.booking_id = bt.booking_id
+             WHERE b.learner_id = $1 OR b.teacher_id = $1
+             ORDER BY b.created_at DESC`,
+            [userId]
+        );
+
+        res.json({ success: true, bookings: rows });
+    } catch (error) {
+        console.error("GET /api/bookings error:", error);
+        res.status(500).json({ success: false, message: "Failed to load bookings" });
+    }
+});
+
+// POST /api/bookings - Initiate INSTANT or 48h TRIAL booking (enforces BR-02)
+app.post("/api/bookings", requireAuth, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const learnerId = await getLocalUserId(client, req.firebaseUser.uid);
+        if (!learnerId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { listing_id, booking_type, start_time, learner_notes } = req.body;
+        if (!listing_id || !["INSTANT", "TRIAL"].includes(booking_type)) {
+            return res.status(400).json({ success: false, message: "Valid listing_id and booking_type required." });
+        }
+
+        await client.query("BEGIN");
+
+        const listingRes = await client.query(
+            `SELECT listing_id, provider_id, price, trial_available, status
+             FROM service_listings
+             WHERE listing_id = $1 LIMIT 1`,
+            [listing_id]
+        );
+
+        if (listingRes.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ success: false, message: "Service listing not found." });
+        }
+
+        const listing = listingRes.rows[0];
+
+        if (listing.status !== "ACTIVE") {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ success: false, message: "This listing is currently paused." });
+        }
+
+        // BR-02: Prevent self-booking
+        if (listing.provider_id === learnerId) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ success: false, message: "You cannot book your own service listing." });
+        }
+
+        // FR-42: Prevent trial if listing does not allow trials
+        if (booking_type === "TRIAL" && !listing.trial_available) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ success: false, message: "48-hour trial is not enabled on this listing." });
+        }
+
+        const bookingRes = await client.query(
+            `INSERT INTO bookings (
+                listing_id, learner_id, teacher_id, booking_type, status, start_time, expected_amount, learner_notes
+             )
+             VALUES ($1, $2, $3, $4, 'REQUESTED', $5, $6, $7)
+             RETURNING *`,
+            [
+                listing.listing_id,
+                learnerId,
+                listing.provider_id,
+                booking_type,
+                start_time || null,
+                listing.price,
+                learner_notes?.trim() || "",
+            ]
+        );
+
+        const booking = bookingRes.rows[0];
+
+        // FR-37 & BR-03: Create 48-hour trial record if TRIAL selected
+        if (booking_type === "TRIAL") {
+            await client.query(
+                `INSERT INTO booking_trials (booking_id, trial_start, trial_end, status)
+                 VALUES ($1, NOW(), NOW() + INTERVAL '48 hours', 'PENDING')`,
+                [booking.booking_id]
+            );
+        }
+
+        await client.query("COMMIT");
+        res.status(201).json({ success: true, booking });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        console.error("POST /api/bookings error:", error);
+        res.status(500).json({ success: false, message: "Failed to create booking request" });
+    } finally {
+        client.release();
+    }
+});
+
+// PATCH /api/bookings/:id/status - Role-aware lifecycle & 48h trial transitions
+app.patch("/api/bookings/:id/status", requireAuth, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const userId = await getLocalUserId(client, req.firebaseUser.uid);
+        if (!userId) return res.status(404).json({ success: false, message: "User not found" });
+
+        const { action } = req.body; // 'ACCEPT' | 'REJECT' | 'CONTINUE_TRIAL' | 'CANCEL' | 'COMPLETE'
+        await client.query("BEGIN");
+
+        const existing = await client.query(
+            `SELECT * FROM bookings WHERE booking_id = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        if (existing.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ success: false, message: "Booking not found" });
+        }
+
+        const bk = existing.rows[0];
+        const isTeacher = bk.teacher_id === userId;
+        const isLearner = bk.learner_id === userId;
+
+        if (!isTeacher && !isLearner) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({ success: false, message: "Not authorized for this booking" });
+        }
+
+        let nextStatus = bk.status;
+
+        if (action === "ACCEPT") {
+            if (!isTeacher) throw new Error("Only the mentor can accept a booking request.");
+            if (bk.booking_type === "TRIAL") {
+                nextStatus = "TRIAL_ACTIVE";
+                await client.query(
+                    `UPDATE booking_trials
+                     SET status = 'ACTIVE', trial_start = NOW(), trial_end = NOW() + INTERVAL '48 hours'
+                     WHERE booking_id = $1`,
+                    [bk.booking_id]
+                );
+            } else {
+                nextStatus = "ACCEPTED";
+            }
+        } else if (action === "REJECT") {
+            if (!isTeacher) throw new Error("Only the mentor can decline a request.");
+            nextStatus = "REJECTED";
+            if (bk.booking_type === "TRIAL") {
+                await client.query(
+                    `UPDATE booking_trials SET status = 'CANCELLED', cancelled_at = NOW() WHERE booking_id = $1`,
+                    [bk.booking_id]
+                );
+            }
+        } else if (action === "CONTINUE_TRIAL") {
+            nextStatus = "ACCEPTED";
+            await client.query(
+                `UPDATE booking_trials SET status = 'CONTINUED', continued_at = NOW() WHERE booking_id = $1`,
+                [bk.booking_id]
+            );
+        } else if (action === "CANCEL") {
+            nextStatus = "CANCELLED";
+            if (bk.booking_type === "TRIAL") {
+                await client.query(
+                    `UPDATE booking_trials SET status = 'CANCELLED', cancelled_at = NOW() WHERE booking_id = $1`,
+                    [bk.booking_id]
+                );
+            }
+        } else if (action === "COMPLETE") {
+            nextStatus = "COMPLETED";
+        } else {
+            throw new Error("Unsupported booking action.");
+        }
+
+        const updated = await client.query(
+            `UPDATE bookings SET status = $1, updated_at = NOW() WHERE booking_id = $2 RETURNING *`,
+            [nextStatus, bk.booking_id]
+        );
+
+        await client.query("COMMIT");
+        res.json({ success: true, booking: updated.rows[0] });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        console.error("PATCH /api/bookings/:id/status error:", error);
+        res.status(400).json({ success: false, message: error.message || "Failed to update booking" });
+    } finally {
+        client.release();
+    }
+});
+
+// ==================================================
 // CURRENT USER
 // ==================================================
 
