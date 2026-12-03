@@ -7,6 +7,7 @@ import { getAuth } from "firebase-admin/auth";
 
 import { pool } from "./db.js";
 import moderationRoutes, { isAuthorizedAdmin } from "./routes/moderation.js";
+import publicProfileRoutes from "./routes/publicProfiles.js";
 
 dotenv.config();
 
@@ -1314,6 +1315,7 @@ app.patch("/api/notifications/read-all", requireAuth, async (req, res) => {
 // STAGE 4: SAFETY REPORTING & ADMIN MODERATION
 // ==================================================
 app.use("/api", requireAuth, moderationRoutes);
+app.use("/api", publicProfileRoutes);
 
 // ==================================================
 // CURRENT USER
