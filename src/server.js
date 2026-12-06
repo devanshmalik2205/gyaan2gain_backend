@@ -210,7 +210,7 @@ app.get("/api/profile/me", requireAuth, async (req, res) => {
 
         const [profileRes, skillsRes, availRes, bookingsRes, peersRes, reviewsRes] = await Promise.all([
             pool.query(
-                `SELECT up.*, u.email, u.phone_number, u.image AS auth_image, u.created_at AS member_since
+                `SELECT up.*, u.email, u.phone_number, u.image AS auth_image, u.account_status, u.created_at AS member_since
                  FROM users u
                  LEFT JOIN user_profiles up ON up.user_id = u.id
                  WHERE u.id = $1`,
@@ -278,6 +278,7 @@ app.get("/api/profile/me", requireAuth, async (req, res) => {
                 profile_image_url: raw.profile_image_url || raw.auth_image || "svg:Afterclap.svg",
                 email: raw.email || "",
                 phone_number: raw.phone_number || "",
+                account_status: raw.account_status || "ACTIVE",
                 member_since: raw.member_since,
                 teaching_rating: Number(raw.teaching_rating || 0),
                 learning_rating: Number(raw.learning_rating || 0),
@@ -1345,6 +1346,7 @@ app.get("/api/me", requireAuth, async (req, res) => {
                 success: true,
                 user: {
                     ...user,
+                    account_status: user.account_status || "ACTIVE",
                     isAdmin,
                     hasProfile,
                     profile: profileRes.rows[0] || null,
@@ -1380,7 +1382,12 @@ app.get("/api/me", requireAuth, async (req, res) => {
         return res.status(201).json({
             success: true,
             message: "User created",
-            user: { ...newUser.rows[0], isAdmin, hasProfile: false },
+            user: {
+                ...newUser.rows[0],
+                account_status: newUser.rows[0].account_status || "ACTIVE",
+                isAdmin,
+                hasProfile: false,
+            },
             firebaseUser,
         });
     } catch (error) {

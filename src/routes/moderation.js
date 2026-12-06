@@ -123,61 +123,87 @@ router.get("/admin/reports", requireAdmin, async (req, res) => {
     }
 });
 
-// PATCH /api/admin/reports/:id - Transition report status & optionally pause listing / suspend user
+// PATCH /api/admin/reports/:id - Transition report status & optionally pause/delete listing or suspend/unsuspend user
 router.patch("/admin/reports/:id", requireAdmin, async (req, res) => {
     const client = await pool.connect();
     try {
-        const adminId = await getLocalUserId(req.firebaseUser.uid);
-        const { status, action } = req.body; // status: 'UNDER_REVIEW' | 'RESOLVED' | 'DISMISSED'
+        const reportId = req.params.id;
+        const { status, action } = req.body || {};
         const validStatuses = ["OPEN", "UNDER_REVIEW", "RESOLVED", "DISMISSED"];
-
-        if (!validStatuses.includes(status)) {
-            return res.status(400).json({ success: false, message: "Invalid report status." });
-        }
+        const normalizedStatus = String(status || "").toUpperCase();
+        const nextStatus = validStatuses.includes(normalizedStatus)
+            ? normalizedStatus
+            : "RESOLVED";
 
         await client.query("BEGIN");
 
-        const repRes = await client.query(
-            `UPDATE reports
-             SET status = $1,
-                 resolved_by = CASE WHEN $1 IN ('RESOLVED', 'DISMISSED') THEN $2 ELSE resolved_by END,
-                 resolved_at = CASE WHEN $1 IN ('RESOLVED', 'DISMISSED') THEN NOW() ELSE resolved_at END
-             WHERE report_id = $3
-             RETURNING *`,
-            [status, adminId, req.params.id]
+        const existingRes = await client.query(
+            `SELECT * FROM reports WHERE report_id = $1 LIMIT 1`,
+            [reportId]
         );
 
-        if (repRes.rows.length === 0) {
+        if (existingRes.rows.length === 0) {
             await client.query("ROLLBACK");
             return res.status(404).json({ success: false, message: "Report not found." });
         }
 
+        const repRes = await client.query(
+            `UPDATE reports
+             SET status = $1
+             WHERE report_id = $2
+             RETURNING *`,
+            [nextStatus, reportId]
+        );
+
         const report = repRes.rows[0];
 
-        // Optional enforcement actions
+        // Optional enforcement actions (only applied when target ID is present)
         if (action === "PAUSE_LISTING" && report.listing_id) {
             await client.query(
-                `UPDATE service_listings SET status = 'PAUSED', updated_at = NOW() WHERE listing_id = $1`,
+                `UPDATE service_listings SET status = 'PAUSED' WHERE listing_id = $1`,
                 [report.listing_id]
             );
         } else if (action === "DELETE_LISTING" && report.listing_id) {
             await client.query(
-                `UPDATE service_listings SET status = 'DELETED', updated_at = NOW() WHERE listing_id = $1`,
+                `UPDATE service_listings SET status = 'DELETED' WHERE listing_id = $1`,
                 [report.listing_id]
             );
         } else if (action === "SUSPEND_USER" && report.reported_user_id) {
             await client.query(
-                `UPDATE users SET account_status = 'SUSPENDED', updated_at = NOW() WHERE id = $1`,
+                `UPDATE users SET account_status = 'SUSPENDED' WHERE id = $1`,
+                [report.reported_user_id]
+            );
+            // Also pause the suspended user's active listings
+            await client.query(
+                `UPDATE service_listings SET status = 'PAUSED' WHERE provider_id = $1 AND status = 'ACTIVE'`,
+                [report.reported_user_id]
+            );
+        } else if (
+            (action === "UNSUSPEND_USER" || action === "ACTIVATE_USER") &&
+            report.reported_user_id
+        ) {
+            await client.query(
+                `UPDATE users SET account_status = 'ACTIVE' WHERE id = $1`,
                 [report.reported_user_id]
             );
         }
 
         await client.query("COMMIT");
-        res.json({ success: true, report });
+        res.json({
+            success: true,
+            report,
+            report_id: report.report_id,
+            status: nextStatus,
+            action: action || null,
+        });
     } catch (error) {
         await client.query("ROLLBACK");
         console.error("PATCH /api/admin/reports/:id error:", error);
-        res.status(500).json({ success: false, message: "Failed to update report" });
+        res.status(500).json({
+            success: false,
+            message: "Failed to update report",
+            error: error.message,
+        });
     } finally {
         client.release();
     }
